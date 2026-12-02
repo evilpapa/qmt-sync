@@ -9,6 +9,7 @@ from typing import Iterator
 import pandas as pd
 
 from ..bridge import QmtBridgeClient
+from ..tushare_client import TushareSyncClient
 from .universe import Instrument
 
 
@@ -24,7 +25,7 @@ def chunks(items: list[Instrument], size: int) -> Iterator[list[Instrument]]:
 
 
 def fetch_batches(
-    qmt: QmtBridgeClient,
+    qmt: QmtBridgeClient | TushareSyncClient,
     instruments: pd.DataFrame,
     start_date: date | str,
     end_date: date | str,

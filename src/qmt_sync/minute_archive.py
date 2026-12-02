@@ -45,6 +45,10 @@ SCHEMA = pa.schema([
 ])
 
 
+class ExistingPartitionPreserved(Exception):
+    """Raised when an unvalidated existing production partition must not be overwritten."""
+
+
 def build_client() -> QmtBridgeClient:
     return QmtBridgeClient(require_bridge=True)
 
@@ -282,7 +286,9 @@ def is_published(path: Path, day: date) -> bool:
     )
 
 
-def publish(path: Path, table: pa.Table) -> None:
+def publish(path: Path, table: pa.Table, *, overwrite_existing: bool = True) -> None:
+    if not overwrite_existing and path.exists():
+        raise ExistingPartitionPreserved(f"拒绝覆盖既有生产分区 {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp") as temporary:
         pq.write_table(table, temporary.name, compression="zstd")
@@ -291,6 +297,12 @@ def publish(path: Path, table: pa.Table) -> None:
             raise DataValidationError(f"Parquet 写后校验失败 {path}")
         os.fchmod(temporary.fileno(), (path.stat().st_mode & 0o777) if path.exists() else 0o600)
         os.fsync(temporary.fileno())
+        if not overwrite_existing:
+            try:
+                os.link(temporary.name, path)
+            except FileExistsError as exc:
+                raise ExistingPartitionPreserved(f"拒绝覆盖既有生产分区 {path}") from exc
+            return
         if path.exists():
             version = sha256(path.read_bytes()).hexdigest()[:12]
             backup = path.with_name(f"{path.stem}.previous-{version}")
@@ -342,10 +354,16 @@ def sync_day(
     root: Path,
     day: date,
     batch_size: int,
+    *,
+    preserve_existing: bool = False,
 ) -> Path:
     path = partition(root, day)
     universe_key = f"universe:{day}"
     if not is_published(path, day):
+        if preserve_existing and path.exists():
+            raise ExistingPartitionPreserved(
+                f"既有分区 {path} 未通过本任务校验，已按 --preserve-existing 跳过并保留待处理积压"
+            )
         saved_universe = db.execute("SELECT value FROM state WHERE key=?", (universe_key,)).fetchone()
         if saved_universe:
             symbols = tuple(json.loads(saved_universe[0]))
@@ -381,7 +399,7 @@ def sync_day(
             "market_symbol_counts": json.dumps(dict(sorted(counts.items()))),
             "zero_trade_symbols": json.dumps(sorted(inactive)),
         }
-        publish(path, table.replace_schema_metadata(metadata))
+        publish(path, table.replace_schema_metadata(metadata), overwrite_existing=not preserve_existing)
         LOGGER.info("已发布 %s，%d 条，有成交 %s，零成交 %d 只", path, table.num_rows, dict(counts), len(inactive))
     else:
         LOGGER.info("已存在通过本任务校验的日分区 %s", path)
@@ -441,10 +459,21 @@ def run(args: argparse.Namespace, db: sqlite3.Connection, client: QmtBridgeClien
             if first <= due:
                 db.execute("UPDATE state SET value=? WHERE key='next_day'", ((due + timedelta(days=1)).isoformat(),))
         days = [date.fromisoformat(value) for (value,) in db.execute("SELECT day FROM pending ORDER BY day")]
+    preserve_existing = bool(getattr(args, "preserve_existing", False))
     failed = False
+    deferred_days: list[date] = []
     for day in days:
         try:
-            sync_day(db, client, args.output_dir, day, args.batch_size)
+            if preserve_existing:
+                sync_day(db, client, args.output_dir, day, args.batch_size, preserve_existing=True)
+            else:
+                sync_day(db, client, args.output_dir, day, args.batch_size)
+        except ExistingPartitionPreserved as exc:
+            LOGGER.warning("%s %s", day, exc)
+            deferred_days.append(day)
+            if args.date is not None:
+                failed = True
+            continue
         except Exception as exc:
             LOGGER.exception("%s 归档未完成", day)
             if args.date is None:
@@ -455,6 +484,11 @@ def run(args: argparse.Namespace, db: sqlite3.Connection, client: QmtBridgeClien
             with db:
                 db.execute("DELETE FROM pending WHERE day=?", (day.isoformat(),))
                 db.execute("DELETE FROM state WHERE key=?", (f"notified:{day}",))
+    if deferred_days:
+        LOGGER.warning(
+            "以下交易日存在未校验的既有生产分区，已跳过发布并保留 pending/batch 积压: %s",
+            ", ".join(item.isoformat() for item in deferred_days),
+        )
     return int(failed)
 
 
@@ -464,6 +498,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=Path("data/tick_1m_parquet"))
     parser.add_argument("--state-dir", type=Path, default=Path("data/qmt_minute_sync"))
     parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument(
+        "--preserve-existing",
+        action="store_true",
+        help="跳过已存在但未通过本任务校验的既有生产分区，仅发布新分区并保留对应积压",
+    )
     args = parser.parse_args(argv)
     if args.batch_size < 1:
         parser.error("--batch-size must be positive")

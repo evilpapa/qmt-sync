@@ -18,6 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+tushare = ["tushare>=1.4.24"]
 kdb = ["pykx>=4.0"]
 hdf5 = ["tables>=3.10.2"]
 

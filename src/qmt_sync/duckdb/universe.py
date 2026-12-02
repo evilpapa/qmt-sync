@@ -9,6 +9,7 @@ import pandas as pd
 
 from ..bridge import QmtBridgeClient
 from ..ticker import normalize_symbol
+from ..tushare_client import TushareSyncClient
 
 
 ASSET_PRIORITY = {
@@ -31,7 +32,7 @@ class Instrument:
 
 
 def discover_instruments(
-    client: QmtBridgeClient,
+    client: QmtBridgeClient | TushareSyncClient,
     sector_map: dict[str, list[str]],
     *,
     asset_types: set[str] | None = None,

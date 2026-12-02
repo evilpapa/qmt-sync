@@ -404,7 +404,7 @@ class QmtBridgeClient:
             "vol": "volume",
         })
         frame["symbol"] = frame["symbol"].map(normalize_symbol)
-        frame["bar_time"] = _parse_datetime(frame["bar_time"], SHANGHAI_TZ)
+        frame["bar_time"] = _parse_datetime(frame["bar_time"], SHANGHAI_TZ).dt.tz_convert(SHANGHAI_TZ).dt.tz_localize(None)
         for col in ("open", "high", "low", "close", "last", "volume", "amount", "bid", "ask", "bid_volume", "ask_volume"):
             if col not in frame.columns:
                 frame[col] = np.nan
@@ -417,7 +417,12 @@ class QmtBridgeClient:
             "volume", "amount", "bid", "ask", "bid_volume", "ask_volume",
         ]
         for symbol, group in frame.groupby("symbol", sort=False):
-            sub = group[cols].sort_values("bar_time").reset_index(drop=True)
+            sub = (
+                group[cols]
+                .sort_values("bar_time", kind="mergesort")
+                .drop_duplicates(subset=["bar_time"], keep="last")
+                .reset_index(drop=True)
+            )
             sub.attrs["source"] = "xtquant"
             result[str(symbol)] = sub
         return result

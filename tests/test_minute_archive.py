@@ -317,3 +317,125 @@ def test_main_closes_sqlite_when_client_build_fails_or_client_close_fails(tmp_pa
     with pytest.raises(OSError, match="client close boom"):
         job.main(argv)
     assert closed == ["client", "db"]
+
+
+def test_preserve_existing_skips_unvalidated_backlog_keeps_state_and_publishes_new_day(monkeypatch, tmp_path):
+    new_day = date(2026, 11, 25)
+    prior_days = (date(2026, 11, 23), date(2026, 11, 24))
+
+    class MultiDayBridge(FakeBridge):
+        def __init__(self):
+            super().__init__()
+            self.breakage = None
+            self.queried_days = []
+
+        def get_market_data_ex(self, *, stock_list, period, subscribe, fill_data, start_time="", **kwargs):
+            assert subscribe is False
+            day_prefix = start_time[:8]
+            self.queried_days.append((day_prefix, period, tuple(stock_list)))
+            frames = {}
+            times = [f"{minute // 60:02d}{minute % 60:02d}00" for minute in sorted(job.REGULAR_MINUTES)]
+            for symbol in stock_list:
+                if period == "1m" and symbol == SUSPENDED:
+                    continue
+                if symbol == SUSPENDED and not fill_data:
+                    continue
+                amount = len(times) * 1000
+                if period == "1d":
+                    suspended = symbol == SUSPENDED
+                    rows = [(day_prefix, 0 if suspended else len(times),
+                             0 if suspended else amount, int(suspended))]
+                else:
+                    rows = [(f"{day_prefix}{minute}", 1, 1000, 0) for minute in times]
+                frames[symbol] = pd.DataFrame(rows, columns=["time", "volume", "amount", "suspendFlag"]).assign(
+                    open=10, high=10, low=10, close=10,
+                )
+            return frames
+
+    bridge = MultiDayBridge()
+    client = fake_client(bridge)
+    monkeypatch.setattr(job, "latest_due", lambda now: new_day)
+    monkeypatch.setattr(job, "trading_days", lambda _client, first, last: [new_day])
+    monkeypatch.setattr(job, "notify", lambda db, day, exc: None)
+
+    original_stats = {}
+    for old_day in prior_days:
+        p = job.partition(tmp_path, old_day)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.Table.from_batches([], schema=job.SCHEMA), p)
+        original_stats[old_day] = (p.read_bytes(), p.stat().st_ino)
+        assert not job.is_published(p, old_day)
+
+    args = Namespace(date=None, output_dir=tmp_path, batch_size=2, preserve_existing=True)
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+            CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE pending (day TEXT PRIMARY KEY);
+            CREATE TABLE batch (day TEXT, key TEXT, payload BLOB, inactive TEXT, PRIMARY KEY(day, key));
+            INSERT INTO state VALUES ('next_day', '2026-11-25');
+            INSERT INTO state VALUES ('universe:2026-11-23', '["000001.SZ"]');
+            INSERT INTO state VALUES ('universe:2026-11-24', '["600000.SH"]');
+            INSERT INTO pending VALUES ('2026-11-23');
+            INSERT INTO pending VALUES ('2026-11-24');
+            INSERT INTO batch VALUES ('2026-11-23', 'k23', X'01', '[]');
+            INSERT INTO batch VALUES ('2026-11-24', 'k24', X'02', '[]');
+        """)
+        assert job.run(args, db, client) == 0
+        assert db.execute("SELECT day FROM pending ORDER BY day").fetchall() == [
+            ("2026-11-23",), ("2026-11-24",),
+        ]
+        assert db.execute("SELECT day, count(*) FROM batch GROUP BY day ORDER BY day").fetchall() == [
+            ("2026-11-23", 1), ("2026-11-24", 1),
+        ]
+        assert db.execute("SELECT value FROM state WHERE key='next_day'").fetchone() == ("2026-11-26",)
+        assert db.execute("SELECT key FROM state WHERE key LIKE 'universe:%' ORDER BY key").fetchall() == [
+            ("universe:2026-11-23",), ("universe:2026-11-24",),
+        ]
+
+    for old_day in prior_days:
+        p = job.partition(tmp_path, old_day)
+        assert (p.read_bytes(), p.stat().st_ino) == original_stats[old_day]
+        assert not job.is_published(p, old_day)
+        assert list(p.parent.glob("*.previous-*")) == []
+
+    new_path = job.partition(tmp_path, new_day)
+    assert job.is_published(new_path, new_day)
+    assert pq.ParquetFile(new_path).metadata.num_rows == 723
+    assert {day_prefix for day_prefix, _, _ in bridge.queried_days} == {"20261125"}
+
+
+def test_preserve_existing_manual_date_refuses_overwrite_and_returns_nonzero(monkeypatch, tmp_path):
+    bridge = FakeBridge()
+    client = fake_client(bridge)
+    monkeypatch.setattr(job, "latest_due", lambda now: DAY)
+    monkeypatch.setattr(job, "trading_days", lambda _client, first, last: [DAY])
+
+    existing = job.partition(tmp_path, DAY)
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_bytes(b"unvalidated-existing-production")
+    orig_ino = existing.stat().st_ino
+
+    args = Namespace(date=DAY, output_dir=tmp_path, batch_size=2, preserve_existing=True)
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+            CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE pending (day TEXT PRIMARY KEY);
+            CREATE TABLE batch (day TEXT, key TEXT, payload BLOB, inactive TEXT, PRIMARY KEY(day, key));
+        """)
+        assert job.run(args, db, client) == 1
+
+    assert existing.read_bytes() == b"unvalidated-existing-production"
+    assert existing.stat().st_ino == orig_ino
+    assert list(existing.parent.glob("*.previous-*")) == []
+    assert bridge.reads == []
+
+
+def test_publish_without_overwrite_refuses_existing_file_atomically(tmp_path):
+    target = job.partition(tmp_path, DAY)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"keep-me")
+    table = pa.Table.from_batches([], schema=job.SCHEMA)
+    with pytest.raises(job.ExistingPartitionPreserved):
+        job.publish(target, table, overwrite_existing=False)
+    assert target.read_bytes() == b"keep-me"
+    assert list(target.parent.glob("*.previous-*")) == []

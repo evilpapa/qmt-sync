@@ -5,8 +5,9 @@ StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 WorkingDirectory=%f
-ExecStart="%f/.venv/bin/qmt-minute-sync"
+ExecStart="%f/.venv/bin/qmt-minute-sync" --preserve-existing
 Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=%f
 TimeoutStartSec=2h
 Restart=on-failure
 RestartSec=5min

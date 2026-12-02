@@ -25,6 +25,7 @@ import pandas as pd
 from ..bridge import QmtBridgeClient
 from ..kdb.store import KdbStore
 from ..targets import MarketDataTarget, parse_targets
+from ..tushare_client import TushareSyncClient
 from .config import SyncConfig, load_sector_map
 from .fetcher import fetch_batches
 from .store import DuckDBStore
@@ -74,7 +75,9 @@ def command_check(config: SyncConfig) -> int:
     return 0
 
 
-def build_data_client(config: SyncConfig) -> QmtBridgeClient:
+def build_data_client(config: SyncConfig) -> QmtBridgeClient | TushareSyncClient:
+    if config.data_source == "tushare":
+        return TushareSyncClient(token=config.tushare_token, timeout=config.timeout)
     return QmtBridgeClient(timeout=config.timeout)
 
 
@@ -108,7 +111,7 @@ def _detail_date(value: object) -> pd.Timestamp | None:
 
 
 def fetch_instrument_details(
-    qmt: QmtBridgeClient,
+    qmt: QmtBridgeClient | TushareSyncClient,
     instruments: pd.DataFrame,
 ) -> tuple[pd.DataFrame, list[dict[str, str]]]:
     """Fetch and normalise contract details for each discovered security."""
@@ -261,6 +264,7 @@ def _sync_market_data(
         logger.info("跳过同步未上市标的 count=%d end_date=%s", skipped_before_listing, end_date)
     symbol_types = dict(zip(instruments["symbol"], instruments["asset_type"]))
     active_asset_types = sorted(set(symbol_types.values()))
+    expected_source = config.expected_source_name
     duckdb_stores: dict[str, DuckDBStore] = {}
     kdb_target: MarketDataTarget | None = None
     if "duckdb" in target_names:
@@ -268,6 +272,7 @@ def _sync_market_data(
             store = DuckDBStore(config.database_path(asset_type))
             resources.callback(store.close)
             store.initialize()
+            store.ensure_source_compatible({expected_source})
             duckdb_stores[asset_type] = store
     if "kdb" in target_names:
         kdb_target = KdbStore(
@@ -278,6 +283,9 @@ def _sync_market_data(
             timeout=config.timeout,
         )
         resources.callback(kdb_target.close)
+        kdb_target.initialize()
+        if hasattr(kdb_target, "ensure_source_compatible"):
+            kdb_target.ensure_source_compatible({expected_source}, period=period)
 
     errors: list[dict[str, str]] = [
         {
@@ -303,7 +311,6 @@ def _sync_market_data(
             store.upsert_instrument_details(detail_partition)
             logger.info("标的元数据导入成功 target=duckdb/%s count=%d", asset_type, len(partition))
         if kdb_target is not None:
-            kdb_target.initialize()
             kdb_target.upsert_instruments(instruments)
             logger.info("标的元数据导入成功 target=kdb count=%d", len(instruments))
 
@@ -445,6 +452,8 @@ def _sync_market_data(
         raise
     return {
         "ok": not errors,
+        "data_source": config.data_source,
+        "source": expected_source,
         "targets": target_names,
         "period": period,
         "run_id": run_ids or None,
@@ -465,12 +474,25 @@ def _sync_market_data(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="将 Big QMT 行情同步到可选的 DuckDB/KDB-X 目标")
-    parser.add_argument("--duckdb-dir", help="拆分后的 DuckDB 目录，默认读取 DUCKDB_DIR 或 data")
+    parser = argparse.ArgumentParser(description="将 Big QMT 或 Tushare 行情同步到可选的 DuckDB/KDB-X 目标")
+    parser.add_argument(
+        "--data-source",
+        choices=["qmt", "tushare"],
+        help="同步数据源：qmt（默认，写 source=xtquant）或 tushare（写 source=tushare）",
+    )
+    parser.add_argument(
+        "--duckdb-dir",
+        help="拆分后的 DuckDB 目录（qmt 默认 QMT_DUCKDB_DIR 或 data/qmt；tushare 默认 TUSHARE_DUCKDB_DIR/DUCKDB_DIR 或 data/tushare）",
+    )
+    parser.add_argument(
+        "--tushare-token", "--account-id",
+        dest="tushare_token",
+        help="Tushare Pro Token（仅 --data-source tushare 生效，默认读 TUSHARE_TOKEN；保留 --account-id 兼容旧参数）",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("check", help="检查 DuckDB 文件、CLI 和 KDB-X 预留端口")
-    subparsers.add_parser("list-sectors", help="读取 QMT 可用板块列表")
+    subparsers.add_parser("list-sectors", help="读取所选数据源的可用板块列表")
 
     sync = subparsers.add_parser("sync", help="同步行情数据")
     sync.add_argument("--targets", default="duckdb", help="同步目标，逗号分隔：duckdb、kdb；默认 duckdb")
@@ -500,7 +522,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        config = SyncConfig.from_env(duckdb_dir=args.duckdb_dir)
+        config = SyncConfig.from_env(
+            data_source=args.data_source,
+            duckdb_dir=args.duckdb_dir,
+            tushare_token=args.tushare_token,
+        )
         if args.command == "check":
             return command_check(config)
         if args.command == "list-sectors":

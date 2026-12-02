@@ -7,6 +7,7 @@ build/
 dist/
 *.egg-info/
 .env
+bigqmt_signal_trader_client_config.py
 data/
 *.duckdb
 *.duckdb.wal
