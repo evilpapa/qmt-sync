@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qmt-sync"
+version = "0.1.0"
+description = "Standalone Big QMT market-data archiver and DuckDB/KDB-X synchroniser."
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "bigqmt-adapter[valkey]",
+    "duckdb>=2.0.0",
+    "numpy>=2.1,<3.0",
+    "pandas==2.3.3",
+    "pyarrow>=18.0.0",
+    "pyyaml>=6.0.4",
+]
+
+[project.optional-dependencies]
+kdb = ["pykx>=4.0"]
+hdf5 = ["tables>=3.10.2"]
+
+[project.scripts]
+qmt-minute-sync = "qmt_sync.minute_archive:main"
+qmt-market-sync = "qmt_sync.duckdb.sync:main"
+qmt-fetch-history = "qmt_sync.tutor.fetch_000001_history:main"
+qmt-instrument-detail = "qmt_sync.tutor.get_000001_instrument_detail:main"
+qmt-local-data = "qmt_sync.tutor.get_000001_local_data:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["qmt_sync*"]
+
+[tool.setuptools.package-data]
+"qmt_sync.duckdb" = ["*.sql", "*.yaml"]
+"qmt_sync.kdb" = ["*.q", "*.md"]
+
+[tool.uv]
+package = true
+
+[tool.uv.sources]
+bigqmt-adapter = { path = "../bigqmt-adapter", editable = true }
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.0",
+]
